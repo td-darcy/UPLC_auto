@@ -1,0 +1,291 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MassLynx report parser</title>
+<!-- Mozilla pdf.js 3.11.174 release files (build folder of pdfjs-3.11.174-dist.zip): keep pdf.js and pdf.worker.js in the same folder as this file. -->
+<script src="pdf.js"></script>
+<style>
+  :root { --bg:#f4f7f9; --card:#fff; --ink:#14202b; --mute:#657789; --line:#dde5eb; --acc:#087991; --acc2:#eef6f8; --shadow:0 8px 24px rgba(20,32,43,.07); }
+  @media (prefers-color-scheme: dark) { :root { --bg:#0f161d; --card:#17212b; --ink:#e6edf3; --mute:#96a7b7; --line:#2a3947; --acc:#51bdd4; --acc2:#15323b; --shadow:0 8px 24px rgba(0,0,0,.18); } }
+  * { box-sizing:border-box; }
+  body { margin:0; padding:28px 20px 60px; background:var(--bg); color:var(--ink); font:15px/1.5 Inter,"Segoe UI",system-ui,sans-serif; }
+  main { max-width:1100px; margin:0 auto; }
+  h1 { font-size:22px; margin:0 0 4px; font-weight:650; letter-spacing:-.02em; }
+  p.sub { margin:0 0 20px; color:var(--mute); }
+  #drop { border:1.5px dashed var(--line); border-radius:12px; padding:34px; text-align:center; background:var(--card); color:var(--mute); cursor:pointer; transition:.15s ease; }
+  #drop.over { border-color:var(--acc); background:var(--acc2); color:var(--ink); }
+  .bar { display:flex; flex-wrap:wrap; gap:14px; align-items:center; margin:20px 0 8px; }
+  .bar label { color:var(--mute); font-size:13px; }
+  select, input[type=number], button { font:inherit; }
+  select, input[type=number] { padding:6px 10px; border:1px solid var(--line); border-radius:6px; background:var(--card); color:var(--ink); }
+  input[type=number] { width:80px; }
+  button { min-height:34px; padding:6px 11px; border:1px solid var(--line); border-radius:7px; cursor:pointer; background:var(--card); color:var(--ink); font-size:13px; font-weight:600; transition:background .15s ease, border-color .15s ease, transform .15s ease; }
+  button:hover { border-color:var(--acc); background:var(--acc2); }
+  button.primary { border-color:var(--acc); background:var(--acc); color:#fff; }
+  button.primary:hover { opacity:.9; }
+  button:active { transform:translateY(1px); }
+  button:focus-visible, select:focus-visible, input:focus-visible, #drop:focus-visible { outline:2px solid var(--acc); outline-offset:2px; }
+  #tables > section { margin-top:18px; overflow:hidden; border:1px solid var(--line); border-radius:12px; background:var(--card); box-shadow:var(--shadow); }
+  .sh { display:flex; align-items:center; gap:8px; padding:14px 16px; border-bottom:1px solid var(--line); }
+  .sh h2 { font-size:15px; margin:0; font-weight:650; letter-spacing:-.01em; }
+  .sh-actions { display:flex; gap:8px; margin-left:auto; }
+  .wrap { overflow-x:auto; }
+  table { border-collapse:collapse; width:100%; max-width:760px; margin:0 auto; table-layout:auto; font-variant-numeric:tabular-nums; }
+  th, td { padding:9px 16px; border-bottom:1px solid var(--line); white-space:nowrap; }
+  th { background:#f8fafb; color:var(--mute); font-weight:650; font-size:12px; text-align:center; }
+  @media (prefers-color-scheme: dark) { th { background:#1b2731; } }
+  tbody tr:last-child td { border-bottom:0; }
+  tbody tr:hover { background:var(--acc2); }
+  td.n { text-align:center; } th.n { text-align:center; }
+  td.dim { color:var(--mute); }
+  th:first-child, td:first-child { width:72px; text-align:center; }
+  th:last-child, td:last-child { text-align:left; }
+  input[type=checkbox] { width:15px; height:15px; accent-color:var(--acc); cursor:pointer; }
+  #msg { margin:10px 0; color:var(--mute); font-size:13px; }
+  #msg.err { color:#c0392b; }
+  .note { margin-top:14px; color:var(--mute); font-size:13px; max-width:80ch; }
+</style>
+</head>
+<body>
+<main>
+  <h1>MassLynx report parser</h1>
+  <p class="sub">Drop MassLynx / OpenLynx PDF reports to get retention time, area and ESI+ m/z for each peak.</p>
+
+  <div id="drop" tabindex="0" role="button" aria-label="Choose PDF reports">Drop PDF reports here or click to choose</div>
+  <input id="file" type="file" accept="application/pdf" multiple hidden>
+  <div id="msg"></div>
+
+  <div class="bar" id="bar" hidden>
+    <label>m/z match window (min) <input id="tol" type="number" min="0" max="0.5" step="0.01" value="0.05"></label>
+    <label><input type="checkbox" id="share" checked> Let close peaks share one spectrum</label>
+  </div>
+  <div id="tables"></div>
+  <p class="note" id="note" hidden>Each peak table in the report (TAC, 254 nm, ELSD and so on) is shown separately. Tick Ignore to leave a peak out (noise, solvent front); the rest of that table is rescaled so Area % sums to 100, and Copy Table and Copy ELN ready Table include only the kept peaks. ESI+ m/z is the tallest labelled ion in the spectrum matching the peak's retention time; other labelled ions follow it.</p>
+</main>
+
+<script>
+window.addEventListener("error", e => { const m = document.getElementById("msg"); m.className = "err"; m.textContent = "Error: " + e.message; });
+window.addEventListener("unhandledrejection", e => { const m = document.getElementById("msg"); m.className = "err"; m.textContent = "Error: " + (e.reason && e.reason.message || e.reason); });
+if (typeof pdfjsLib === "undefined") {
+  document.getElementById("msg").className = "err";
+  document.getElementById("msg").textContent = "The PDF reader file pdf.js was not found. Save pdf.js and pdf.worker.js (version 3.11.174) in the same folder as this page.";
+  throw new Error("pdf.js missing");
+}
+pdfjsLib.GlobalWorkerOptions.workerSrc = "pdf.worker.js";
+
+const SCI = /^-?\d+(\.\d+)?e[+-]\d+$/i;
+const NUM = /^-?\d+(\.\d+)?$/;
+const STRICT = /^\d+\s+(?:\S+\s+)*?\d+\.\d+\s+-?\d+(?:\.\d+)?(?:e[+-]?\d+)?\s+\d{1,3}\.\d+\s+\d+(?:\.\d+)?\s+-?\d+(?:\.\d+)?(?:e[+-]?\d+)?(?:\s|$)/i;   // peak, [name], time, area, area%, width, height
+const ANYNUM = /^-?\d+(\.\d+)?(e[+-]?\d+)?$/i;   // plain or scientific, e.g. 1234 or 1.23e+004
+
+/* pages: array of pages, each an array of text items {s, x, y} in content-stream order */
+function parseReport(pages) {
+  const out = { file:"", date:"", uv:[], specs:[], hdr:0, bad:[], peakish:[] };
+  let channel = null, mode = null, spec = null, tableChan = null, tableN = 0, lastPeak = 0;
+  // each peak table gets its own label: the detector title just before it, or "Table n" if none was recognised
+  const startTable = () => { tableChan = channel || ("Table " + (++tableN)); channel = null; lastPeak = 0; };
+
+  for (const items of pages) {
+    // Rebuild lines: consecutive items on one baseline, so chart axis labels at the same height do not join a table row
+    const lines = []; let prev = null;
+    for (const it of items) {
+      if (prev && Math.abs(prev.y - it.y) < 2) prev.items.push(it);
+      else { prev = { y: it.y, items: [it] }; lines.push(prev); }
+    }
+    const lineText = new Map(), firstSet = new Set();
+    for (const l of lines) {
+      l.items.sort((a, b) => a.x - b.x);
+      firstSet.add(l.items[0]);
+      const t = l.items.map(i => i.s.trim()).join(" ").replace(/\s+/g, " ");
+      for (const i of l.items) lineText.set(i, t);
+    }
+
+    for (const it of items) {
+      const s = it.s.trim();
+      if (!s) continue;
+      let m;
+      if ((m = s.match(/file name::\s*(\S+)/i)) && !out.file) out.file = m[1];
+      if ((m = s.match(/^Date:\s*(\S+)/i)) && !out.date) out.date = m[1];
+
+      // UV channel titles
+      // titles can be split into several items, so test the whole line
+      const lt = lineText.get(it);
+      if ((m = lt.match(/UV Detector:\s*(\w+).*?\((\d+)\s*-\s*(\d+)\)/))) { channel = `UV ${m[1]} ${m[2]}-${m[3]} nm`; mode = null; continue; }
+      if ((m = lt.match(/PDA Ch\d+\s+(\d+)\s*nm/))) { channel = `PDA ${m[1]} nm`; mode = null; continue; }
+      if (/\bELSD\b|\bELS\b|Evaporative/i.test(lt)) { channel = "ELSD"; mode = null; continue; }
+      if ((m = lt.match(/^\d+:\s*(?:UV|PDA)[^()]*$/)) && !/Peak/.test(lt)) { channel = lt.replace(/\s+/g, " ").trim(); mode = null; continue; }
+
+      if (/Peak/i.test(s) && !/^Peak (Number|ID)\b/.test(s) && out.peakish.length < 4) out.peakish.push(s.slice(0, 60));
+      if (/^Peak Number\b/.test(s)) { mode = "uv"; out.hdr++; startTable(); continue; }
+      if (/^Peak ID\b/.test(s)) { mode = "specHead"; spec = null; continue; }
+
+      if (mode === "uv" || (firstSet.has(it) && STRICT.test(lineText.get(it)))) {   // second test finds rows even if the header wording differs
+        // a table row arrives as one line: peak, [compound], time, area, area%, ...
+        if (!firstSet.has(it)) continue;
+        const t = lineText.get(it).split(" ");
+        if (!/^\d+$/.test(t[0])) { if (/^(Time|m\/z)$/.test(s)) mode = null; continue; }
+        const k = t.findIndex((v, i) => i >= 1 && /^\d+\.\d+$/.test(v) && ANYNUM.test(t[i + 1] || "") && /^\d+\.\d+$/.test(t[i + 2] || ""));
+        if (k <= 0 && out.bad.length < 3) out.bad.push(t.join(" ").slice(0, 100));
+        if (k > 0) { if (mode !== "uv") { startTable(); mode = "uv"; } else if (+t[0] <= lastPeak && lastPeak > 0) startTable(); lastPeak = +t[0]; }
+        if (k > 0) out.uv.push({ channel: tableChan, peak: +t[0], compound: t.slice(1, k).join(" "), rt: +t[k], area: t[k + 1], areaPct: +t[k + 2] });
+        continue;
+      }
+
+      if (mode === "specHead") {
+        // spectra sit side by side, so read the "peak id, [compound], time" row item by item, not by line
+        if (!spec && /^\d+$/.test(s)) spec = { id: +s, rt: null, pol: null, labels: [] };
+        else if (spec && /^\d+\.\d+$/.test(s)) { spec.rt = +s; out.specs.push(spec); mode = "spec"; }
+        continue;
+      }
+
+      if (mode === "spec" && spec) {
+        if (/MS ES/.test(s)) { spec.pol = /MS ES\+/.test(s) ? "+" : "-"; spec.armed = true; spec.gotInt = /MS ES[+-]?\s*\d/.test(s); continue; }
+        if (!spec.armed) continue;                    // axis ticks come before the polarity marker
+        if (!spec.gotInt && ANYNUM.test(s)) { spec.gotInt = true; continue; }   // first number after the marker is the max intensity
+        if (SCI.test(s)) continue;                    // max intensity
+        if (NUM.test(s)) spec.labels.push({ mz: +s, y: it.y });
+        else {                                         // several labels merged in one item
+          const parts = /^(\d+\.\d)+$/.test(s) ? s.match(/\d+\.\d/g) : s.split(/\s+/);   // labels printed with one decimal
+          if (parts.every(p => NUM.test(p))) parts.forEach(p => spec.labels.push({ mz: +p, y: it.y }));
+        }
+      }
+    }
+  }
+  return out;
+}
+function firstOfLine(items, it) {
+  let best = null;
+  for (const o of items) if (Math.abs(o.y - it.y) < 2 && (!best || o.x < best.x)) best = o;
+  return best;
+}
+
+/* Attach ESI+ ions to UV peaks by retention time; each spectrum goes to one peak only (the closest) */
+function buildRows(reports, channel, tol, share) {
+  const rows = [];
+  for (const r of reports) {
+    const peaks = r.uv.filter(p => p.channel === channel);
+    const pairs = [];
+    peaks.forEach((p, i) => r.specs.filter(s => s.pol === "+").forEach(s => {
+      const d = Math.abs(s.rt - p.rt); if (d <= tol) pairs.push({ i, s, d });
+    }));
+    pairs.sort((x, y) => x.d - y.d);
+    const takenSpec = new Set(), match = {};
+    for (const q of pairs) if (!(q.i in match) && (share || !takenSpec.has(q.s))) { match[q.i] = q.s; takenSpec.add(q.s); }
+    peaks.forEach((p, i) => {
+      let top = "", others = "";
+      const s = match[i];
+      if (s) {
+        const ls = [...s.labels].sort((a, b) => b.y - a.y);
+        if (ls.length) { top = ls[0].mz.toFixed(1); others = ls.slice(1).map(l => l.mz.toFixed(1)).join(", "); }
+      } else {
+        const near = pairs.find(q => q.i === i);                       // spectrum exists but belongs to a closer peak
+        if (near) { const j = peaks.findIndex((_, k) => match[k] === near.s); if (j >= 0) top = `see ${peaks[j].rt.toFixed(2)} min`; }
+      }
+      rows.push({ key: r.file + "|" + channel + "|" + p.peak, pct: p.areaPct, file: r.file, date: r.date, peak: p.peak, rt: p.rt.toFixed(2), area: p.area, areaPct: p.areaPct.toFixed(2), top, others });
+    });
+  }
+  return rows;
+}
+
+/* ---------- UI ---------- */
+const $ = id => document.getElementById(id);
+let reports = [];
+const COLS = [["RT (min)","rt","n"],["Area %","adj","n"],["ESI+ m/z","top","n"],["Other ESI+ m/z","others","dim"]];
+const ignored = new Set();
+
+async function readPdf(file) {
+  const pdf = await pdfjsLib.getDocument({ data: await file.arrayBuffer(), isEvalSupported: false }).promise;
+  const pages = [];
+  for (let i = 1; i <= pdf.numPages; i++) {
+    const tc = await (await pdf.getPage(i)).getTextContent();
+    pages.push(tc.items.filter(t => t.str && t.str.trim()).map(t => ({ s: t.str, x: t.transform[4], y: t.transform[5] })));
+  }
+  return pages;
+}
+
+async function handle(files) {
+  const msg = $("msg"); msg.className = ""; msg.textContent = "Reading…";
+  const errs = [], summary = [];
+  for (const f of files) {
+    try {
+      const pages = await readPdf(f);
+      const r = parseReport(pages);
+      if (!r.file) r.file = f.name;
+      r.raw = pages;
+      summary.push(`${f.name}: ${pages.length} pages, ${pages.reduce((a, p) => a + p.length, 0)} text items, ${r.uv.length} UV peaks, ${r.specs.filter(s => s.pol === "+").length} ESI+ spectra`);
+      if (!r.uv.length) errs.push(`${f.name}: no peak table found (table headers seen: ${r.hdr}; other "Peak" text: ${r.peakish.join(" / ") || "none"}; rows not understood: ${r.bad.join(" / ") || "none"})`);
+      reports.push(r);
+    } catch (e) { errs.push(`${f.name}: could not be read`); }
+  }
+  msg.textContent = summary.join(" | ") + (errs.length ? "  Problems: " + errs.join("; ") : "");
+  if (errs.length) msg.className = "err";
+  render();
+}
+
+/* Left-out peaks are removed and the remaining report area % values are rescaled to sum to 100 per file.
+   Report area % is used (not the one-figure area) because it keeps two decimals. */
+function adjust(rows, ign) {
+  const sums = {};
+  const anyIgn = {};
+  for (const r of rows) { if (!ign.has(r.key)) sums[r.file] = (sums[r.file] || 0) + r.pct; else anyIgn[r.file] = true; }
+  for (const r of rows) {
+    r.ign = ign.has(r.key);
+    r.adj = r.ign ? "-" : !anyIgn[r.file] ? r.pct.toFixed(2) : (sums[r.file] ? (r.pct / sums[r.file] * 100).toFixed(2) : "");   // untouched files keep the report's own values
+  }
+  return rows;
+}
+
+const esc = s => String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+function render() {
+  const chans = [...new Set(reports.flatMap(r => r.uv.map(p => p.channel)))];
+  const secs = [];
+  for (const ch of chans) {
+    const rows = adjust(buildRows(reports, ch, +$("tol").value, $("share").checked), ignored);
+    if (rows.length) secs.push({ ch, rows });
+  }
+  window._secs = secs;
+  $("bar").hidden = $("note").hidden = !secs.length;
+  $("tables").innerHTML = secs.map((s, i) =>
+    `<section><div class="sh"><h2>${esc(s.ch)}</h2><div class="sh-actions"><button data-act="copy" data-i="${i}">Copy table</button><button class="primary" data-act="eln" data-i="${i}">Copy ELN ready Table</button></div></div>` +
+    `<div class="wrap"><table><thead><tr><th>Ignore</th>${COLS.map(c => `<th class="${c[2]==='n'?'n':''}">${c[0]}</th>`).join("")}</tr></thead><tbody>` +
+    s.rows.map(r => `<tr style="${r.ign ? 'opacity:.45;text-decoration:line-through' : ''}"><td><input type="checkbox" data-k="${esc(r.key)}" ${r.ign ? "checked" : ""} aria-label="Ignore peak at ${esc(r.rt)} min"></td>` +
+      COLS.map(c => `<td class="${c[2]||''}">${esc(r[c[1]])}</td>`).join("") + "</tr>").join("") +
+    "</tbody></table></div></section>").join("");
+}
+
+function asText(rows, sep) {   // kept peaks only
+  const q = v => sep === "," && /[",\n]/.test(v) ? `"${String(v).replace(/"/g, '""')}"` : v;
+  return [COLS.map(c => c[0]), ...rows.filter(r => !r.ign).map(r => COLS.map(c => r[c[1]]))].map(a => a.map(q).join(sep)).join("\n");
+}
+function asElnText(rows) {
+  const cleanNumber = v => String(v).replace(/\.0+$/, "").replace(/(\.\d*?)0+$/, "$1");
+  return rows.filter(r => !r.ign).map(r =>
+    `tR ${cleanNumber(r.rt)} min: ${cleanNumber(r.adj)}% area, m/z = ${r.top ? cleanNumber(r.top) : "not detected"} (ESI+)`
+  ).join("\n");
+}
+
+$("tables").addEventListener("click", async e => {
+  const b = e.target.closest("button[data-act]"); if (!b) return;
+  const s = window._secs[+b.dataset.i];
+  if (b.dataset.act === "copy") {
+    await navigator.clipboard.writeText(asText(s.rows, "\t"));
+    $("msg").className = ""; $("msg").textContent = `${s.ch} table copied. Paste it into your ELN or Excel.`;
+  } else if (b.dataset.act === "eln") {
+    await navigator.clipboard.writeText(asElnText(s.rows));
+    $("msg").className = ""; $("msg").textContent = `${s.ch} ELN-ready text copied.`;
+  }
+});
+$("drop").onclick = () => $("file").click();
+$("drop").onkeydown = e => { if (e.key === "Enter" || e.key === " ") $("file").click(); };
+$("file").onchange = e => { handle([...e.target.files]); e.target.value = ""; };
+["dragover","dragenter"].forEach(ev => $("drop").addEventListener(ev, e => { e.preventDefault(); $("drop").classList.add("over"); }));
+["dragleave","drop"].forEach(ev => $("drop").addEventListener(ev, e => { e.preventDefault(); $("drop").classList.remove("over"); }));
+$("drop").addEventListener("drop", e => handle([...e.dataTransfer.files].filter(f => /pdf$/i.test(f.type) || /\.pdf$/i.test(f.name))));
+$("tables").addEventListener("change", e => { const k = e.target.dataset && e.target.dataset.k; if (k) { e.target.checked ? ignored.add(k) : ignored.delete(k); render(); } });
+$("tol").oninput = $("share").onchange = render;
+</script>
+</body>
+</html>

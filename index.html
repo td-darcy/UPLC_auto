@@ -43,6 +43,10 @@
   th:first-child, td:first-child { width:72px; text-align:center; }
   th:last-child, td:last-child { text-align:left; }
   input[type=checkbox] { width:15px; height:15px; accent-color:var(--acc); cursor:pointer; }
+  .plot { padding:8px 16px 12px; border-bottom:1px solid var(--line); }
+  .plot .pt { display:flex; align-items:center; gap:8px; color:var(--mute); font-size:12px; }
+  .plot .pt button { margin-left:auto; min-height:28px; font-size:12px; }
+  .plot svg { width:100%; height:auto; max-height:240px; color:var(--ink); }
   #msg { margin:10px 0; color:var(--mute); font-size:13px; }
   #msg.err { color:#c0392b; }
   .note { margin-top:14px; color:var(--mute); font-size:13px; max-width:80ch; }
@@ -60,6 +64,7 @@
   <div class="bar" id="bar" hidden>
     <label>m/z match window (min) <input id="tol" type="number" min="0" max="0.5" step="0.01" value="0.05"></label>
     <label><input type="checkbox" id="share" checked> Let close peaks share one spectrum</label>
+    <label>Re-plot peak width from <select id="wmode"><option value="area">area ÷ height</option><option value="fwhm">Width = FWHM</option><option value="base">Width = baseline</option></select></label>
   </div>
   <div id="tables"></div>
   <p class="note" id="note" hidden>Each peak table in the report (TAC, 254 nm, ELSD and so on) is shown separately. Tick Ignore to leave a peak out (noise, solvent front); the rest of that table is rescaled so Area % sums to 100, and Copy Table and Copy ELN ready Table include only the kept peaks. ESI+ m/z is the tallest labelled ion in the spectrum matching the peak's retention time; other labelled ions follow it.</p>
@@ -79,6 +84,97 @@ const SCI = /^-?\d+(\.\d+)?e[+-]\d+$/i;
 const NUM = /^-?\d+(\.\d+)?$/;
 const STRICT = /^\d+\s+(?:\S+\s+)*?\d+\.\d+\s+-?\d+(?:\.\d+)?(?:e[+-]?\d+)?\s+\d{1,3}\.\d+\s+\d+(?:\.\d+)?\s+-?\d+(?:\.\d+)?(?:e[+-]?\d+)?(?:\s|$)/i;   // peak, [name], time, area, area%, width, height
 const ANYNUM = /^-?\d+(\.\d+)?(e[+-]?\d+)?$/i;   // plain or scientific, e.g. 1234 or 1.23e+004
+
+/* ---------- recover the real traces from the report's vector graphics ---------- */
+function mul(m, n) { return [m[0]*n[0]+m[2]*n[1], m[1]*n[0]+m[3]*n[1], m[0]*n[2]+m[2]*n[3], m[1]*n[2]+m[3]*n[3], m[0]*n[4]+m[2]*n[5]+m[4], m[1]*n[4]+m[3]*n[5]+m[5]]; }
+/* Walk one page's drawing commands; join consecutive stroked segments into polylines (chromatograms are drawn as thousands of tiny segments) */
+function findChains(list) {
+  const O = pdfjsLib.OPS, chains = [], stack = [];
+  let ctm = [1, 0, 0, 1, 0, 0], col = "0", path = [], cur = null;
+  const tp = (x, y) => [ctm[0]*x + ctm[2]*y + ctm[4], ctm[1]*x + ctm[3]*y + ctm[5]];
+  const flush = () => {
+    for (const sp of path) {
+      if (sp.length < 2) continue;
+      const e = cur && cur.pts[cur.pts.length - 1];
+      if (cur && cur.col === col && Math.abs(e[0] - sp[0][0]) < 0.05 && Math.abs(e[1] - sp[0][1]) < 0.05) cur.pts.push(...sp.slice(1));
+      else { cur = { col, pts: sp }; chains.push(cur); }
+    }
+    path = [];
+  };
+  for (let i = 0; i < list.fnArray.length; i++) {
+    const f = list.fnArray[i], a = list.argsArray[i];
+    if (f === O.save) stack.push(ctm);
+    else if (f === O.restore) ctm = stack.pop() || ctm;
+    else if (f === O.transform) ctm = mul(ctm, a);
+    else if (f === O.setStrokeRGBColor) col = String(a);
+    else if (f === O.setStrokeGray) col = String(a);
+    else if (f === O.constructPath) {
+      let k = 0; const c = a[1];
+      for (const op of a[0]) {
+        if (op === O.moveTo) { path.push([tp(c[k], c[k+1])]); k += 2; }
+        else if (op === O.lineTo) { if (!path.length) path.push([]); path[path.length-1].push(tp(c[k], c[k+1])); k += 2; }
+        else if (op === O.curveTo) k += 6;
+        else if (op === O.curveTo2 || op === O.curveTo3 || op === O.rectangle) k += 4;
+      }
+    }
+    else if (f === O.stroke || f === O.closeStroke) flush();
+    else if (f === O.endPath || f === O.fill || f === O.eoFill || f === O.fillStroke || f === O.eoFillStroke) path = [];
+  }
+  return chains.filter(c => c.pts.length >= 10 && !/^(25[0-5],){2}25[0-5]$|^1,1,1$/.test(c.col));
+}
+function chanName(lt) {
+  let m;
+  if ((m = lt.match(/UV Detector:\s*(\w+).*?\((\d+)\s*-\s*(\d+)\)/))) return `UV ${m[1]} ${m[2]}-${m[3]} nm`;
+  if ((m = lt.match(/PDA Ch\d+\s+(\d+)\s*nm/))) return `PDA ${m[1]} nm`;
+  if (/\bELSD\b|\bELS\b|Evaporative/i.test(lt)) return "ELSD";
+  return null;
+}
+function fitLine(xs, ys) {   // least squares y = a x + b
+  const n = xs.length, mx = xs.reduce((s, v) => s + v, 0) / n, my = ys.reduce((s, v) => s + v, 0) / n;
+  let sxx = 0, sxy = 0; xs.forEach((x, i) => { sxx += (x - mx) ** 2; sxy += (x - mx) * (ys[i] - my); });
+  const a = sxx ? sxy / sxx : 0; return { a, b: my - a * mx, ok: sxx > 0 };
+}
+/* For every long polyline: find its time axis (a row of numeric tick labels just below it), its intensity axis (numeric labels to the left)
+   and its title (nearest detector line above it), so the plot is located from the page content and not from fixed positions. */
+function buildTraces(pages, chains) {
+  const out = [];
+  pages.forEach((items, pi) => {
+    const nums = items.map(i => ({ v: parseFloat(i.s), s: i.s.trim(), x: i.x, xc: i.x + (i.w || 0) / 2, xr: i.x + (i.w || 0), y: i.y }))
+      .filter(i => /^-?\d+(\.\d+)?(e[+-]?\d+)?$/i.test(i.s));
+    const lines = []; let prev = null;
+    for (const it of items) { if (prev && Math.abs(prev.y - it.y) < 2) prev.it.push(it); else { prev = { y: it.y, it: [it] }; lines.push(prev); } }
+    lines.forEach(l => { l.it.sort((a, b) => a.x - b.x); l.t = l.it.map(i => i.s.trim()).join(" ").replace(/\s+/g, " "); l.x0 = l.it[0].x; l.x1 = l.it[l.it.length-1].x + (l.it[l.it.length-1].w || 0); });
+    const all = chains[pi] || [], span = c => Math.max(...c.pts.map(p => p[0])) - Math.min(...c.pts.map(p => p[0]));
+    const mains = all.filter(c => c.pts.length >= 100 && span(c) > 100), overlays = all.filter(c => !mains.includes(c));
+    for (const c of mains) {
+      const xs = c.pts.map(p => p[0]), ys = c.pts.map(p => p[1]);
+      const x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys);
+      // time axis: nearest row (below the trace) of >=3 numeric labels spanning it
+      const cand = nums.filter(n => n.y <= y0 + 2 && n.y >= y0 - 45 && n.xc > x0 - 40 && n.xc < x1 + 40);
+      const rows = {}; cand.forEach(n => (rows[Math.round(n.y / 2)] = rows[Math.round(n.y / 2)] || []).push(n));
+      const row = Object.values(rows).filter(r => r.length >= 3).sort((p, q) => q[0].y - p[0].y)[0];
+      if (!row) continue;
+      const fx = fitLine(row.map(n => n.xc), row.map(n => n.v)); if (!fx.ok) continue;
+      // intensity axis: right-aligned numeric labels just left of the trace
+      const yc = nums.filter(n => n.xr < x0 + 2 && n.xr > x0 - 70 && n.y >= y0 - 14 && n.y <= y1 + 120);
+      const colx = {}; yc.forEach(n => (colx[Math.round(n.xr / 4)] = colx[Math.round(n.xr / 4)] || []).push(n));
+      const ycol = Object.values(colx).sort((p, q) => q.length - p.length)[0];
+      const fy = ycol && ycol.length >= 2 ? fitLine(ycol.map(n => n.y + 3), ycol.map(n => n.v)) : null;
+      const title = lines.filter(l => l.y > y1 && l.y - y1 < 300 && l.x0 < x1 && l.x1 > x0 && /UV Detector|PDA Ch|MS ES|TIC|ELS/.test(l.t)).sort((p, q) => p.y - q.y)[0];
+      // integrated peaks are redrawn in colour over the black trace: swap those stretches in
+      let pts = c.pts;
+      for (const ov of overlays) {
+        const ox = ov.pts.map(p => p[0]), oy = ov.pts.map(p => p[1]), a0 = Math.min(...ox), a1 = Math.max(...ox);
+        if (ov.col !== c.col && a0 >= x0 - 1 && a1 <= x1 + 1 && Math.abs(Math.min(...oy) - y0) < 12 && Math.max(...oy) - y0 < 400) pts = pts.filter(p => p[0] < a0 || p[0] > a1).concat(ov.pts);
+      }
+      pts = pts.slice().sort((p, q) => p[0] - q[0]);
+      const t = pts.map(p => fx.a * p[0] + fx.b);
+      const v = pts.map(p => fy && fy.ok ? fy.a * p[1] + fy.b : p[1] - y0);
+      out.push({ page: pi + 1, title: title ? title.t : "", chan: title ? chanName(title.t) : null, t, v, scaled: !!(fy && fy.ok) });
+    }
+  });
+  return out;
+}
 
 /* pages: array of pages, each an array of text items {s, x, y} in content-stream order */
 function parseReport(pages) {
@@ -129,7 +225,7 @@ function parseReport(pages) {
         const k = t.findIndex((v, i) => i >= 1 && /^\d+\.\d+$/.test(v) && ANYNUM.test(t[i + 1] || "") && /^\d+\.\d+$/.test(t[i + 2] || ""));
         if (k <= 0 && out.bad.length < 3) out.bad.push(t.join(" ").slice(0, 100));
         if (k > 0) { if (mode !== "uv") { startTable(); mode = "uv"; } else if (+t[0] <= lastPeak && lastPeak > 0) startTable(); lastPeak = +t[0]; }
-        if (k > 0) out.uv.push({ channel: tableChan, peak: +t[0], compound: t.slice(1, k).join(" "), rt: +t[k], area: t[k + 1], areaPct: +t[k + 2] });
+        if (k > 0) out.uv.push({ channel: tableChan, peak: +t[0], compound: t.slice(1, k).join(" "), rt: +t[k], area: t[k + 1], areaPct: +t[k + 2], width: parseFloat(t[k + 3]), height: parseFloat(t[k + 4]) });
         continue;
       }
 
@@ -183,7 +279,7 @@ function buildRows(reports, channel, tol, share) {
         const near = pairs.find(q => q.i === i);                       // spectrum exists but belongs to a closer peak
         if (near) { const j = peaks.findIndex((_, k) => match[k] === near.s); if (j >= 0) top = `see ${peaks[j].rt.toFixed(2)} min`; }
       }
-      rows.push({ key: r.file + "|" + channel + "|" + p.peak, pct: p.areaPct, file: r.file, date: r.date, peak: p.peak, rt: p.rt.toFixed(2), area: p.area, areaPct: p.areaPct.toFixed(2), top, others });
+      rows.push({ key: r.file + "|" + channel + "|" + p.peak, pct: p.areaPct, rtn: p.rt, h: p.height, wd: p.width, ar: parseFloat(p.area), file: r.file, date: r.date, peak: p.peak, rt: p.rt.toFixed(2), area: p.area, areaPct: p.areaPct.toFixed(2), top, others });
     });
   }
   return rows;
@@ -197,12 +293,13 @@ const ignored = new Set();
 
 async function readPdf(file) {
   const pdf = await pdfjsLib.getDocument({ data: await file.arrayBuffer(), isEvalSupported: false }).promise;
-  const pages = [];
+  const pages = [], chains = [];
   for (let i = 1; i <= pdf.numPages; i++) {
-    const tc = await (await pdf.getPage(i)).getTextContent();
-    pages.push(tc.items.filter(t => t.str && t.str.trim()).map(t => ({ s: t.str, x: t.transform[4], y: t.transform[5] })));
+    const pg = await pdf.getPage(i), tc = await pg.getTextContent();
+    pages.push(tc.items.filter(t => t.str && t.str.trim()).map(t => ({ s: t.str, x: t.transform[4], y: t.transform[5], w: t.width })));
+    try { chains.push(findChains(await pg.getOperatorList())); } catch (e) { chains.push([]); }
   }
-  return pages;
+  return { pages, chains };
 }
 
 async function handle(files) {
@@ -210,10 +307,11 @@ async function handle(files) {
   const errs = [], summary = [];
   for (const f of files) {
     try {
-      const pages = await readPdf(f);
+      const { pages, chains } = await readPdf(f);
       const r = parseReport(pages);
       if (!r.file) r.file = f.name;
       r.raw = pages;
+      try { r.traces = buildTraces(pages, chains); } catch (e) { r.traces = []; }
       summary.push(`${f.name}: ${pages.length} pages, ${pages.reduce((a, p) => a + p.length, 0)} text items, ${r.uv.length} UV peaks, ${r.specs.filter(s => s.pol === "+").length} ESI+ spectra`);
       if (!r.uv.length) errs.push(`${f.name}: no peak table found (table headers seen: ${r.hdr}; other "Peak" text: ${r.peakish.join(" / ") || "none"}; rows not understood: ${r.bad.join(" / ") || "none"})`);
       reports.push(r);
@@ -239,6 +337,44 @@ function adjust(rows, ign) {
 
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
+
+/* Re-plot: use the real trace recovered from the PDF when the page has one for this detector; otherwise rebuild each peak as a
+   Gaussian from RT, height and width (or area / height) and sum them (approximate). */
+function plotsFor(s) {
+  const mode = $("wmode").value, byFile = {};
+  s.rows.filter(r => !r.ign).forEach(r => (byFile[r.file] = byFile[r.file] || []).push(r));
+  return Object.entries(byFile).map(([f, rs]) => {
+    const rep = reports.find(x => x.file === f), tr = rep && (rep.traces || []).find(t => t.chan === s.ch);
+    let pts = [], labs = [];                       // pts: [time, intensity relative to the tallest point]
+    if (tr) {
+      const vmax = Math.max(...tr.v), st = Math.max(1, Math.floor(tr.t.length / 1500));
+      pts = tr.t.filter((_, i) => i % st === 0).map((t, i) => [t, tr.v[i * st] / vmax]);
+      labs = rs.map(r => { let q = pts[0]; pts.forEach(p => { if (Math.abs(p[0] - r.rtn) < Math.abs(q[0] - r.rtn)) q = p; }); return { rt: r.rtn, y: q[1], lab: r.rt }; });
+    } else {
+      const pk = rs.filter(r => r.h > 0).map(r => {
+        let sg = mode === "fwhm" ? r.wd / 2.355 : mode === "base" ? r.wd / 4 : r.ar / (r.h * 2.5066);
+        if (sg > 0.3) sg /= 60;                    // value was probably in seconds
+        return { rt: r.rtn, h: r.h, sg: sg > 0 ? sg : 0.01, lab: r.rt };
+      });
+      if (!pk.length) return "";
+      const hmax = Math.max(...pk.map(p => p.h)), xe = Math.max(...pk.map(p => p.rt)) + 0.4;
+      for (let i = 0; i <= 1500; i++) { const x = i / 1500 * xe; let y = 0; for (const p of pk) y += p.h / hmax * Math.exp(-0.5 * ((x - p.rt) / p.sg) ** 2); pts.push([x, y]); }
+      labs = pk.map(p => ({ rt: p.rt, y: p.h / hmax, lab: p.lab }));
+    }
+    if (!pts.length) return "";
+    const x1 = Math.max(...pts.map(p => p[0])), W = 800, H = 220, L = 44, R = 12, T = 16, B = 30;
+    const X = v => L + v / x1 * (W - L - R), Y = v => T + (1 - Math.min(Math.max(v, -0.03), 1.05)) * (H - T - B);
+    const d = pts.map((p, i) => (i ? "L" : "M") + X(p[0]).toFixed(1) + " " + Y(p[1]).toFixed(1)).join("");
+    const step = x1 > 6 ? 1 : 0.5; let ticks = "";
+    for (let v = 0; v <= x1 + 1e-9; v += step) ticks += `<line x1="${X(v)}" x2="${X(v)}" y1="${H - B}" y2="${H - B + 4}" stroke="currentColor"/><text x="${X(v)}" y="${H - B + 16}" text-anchor="middle" font-size="11" fill="currentColor">${v}</text>`;
+    const lt = labs.filter(p => p.y > 0.03).map(p => `<text x="${X(p.rt)}" y="${Y(p.y) - 4}" text-anchor="middle" font-size="10" fill="currentColor">${p.lab}</text>`).join("");
+    return `<div class="plot"><div class="pt"><span>${esc(f)}: ${tr ? "trace recovered from the PDF" : "reconstructed from peak table (approximate)"}</span><button data-act="svg" data-name="${esc(f)}_${esc(s.ch).replace(/\W+/g, "_")}">Download SVG</button></div>` +
+      `<svg viewBox="0 0 ${W} ${H}"><line x1="${L}" x2="${W - R}" y1="${H - B}" y2="${H - B}" stroke="currentColor"/><line x1="${L}" x2="${L}" y1="${T}" y2="${H - B}" stroke="currentColor"/>` +
+      `${ticks}<text x="${(L + W - R) / 2}" y="${H - 2}" text-anchor="middle" font-size="11" fill="currentColor">Time (min)</text><text x="${L - 6}" y="${T + 8}" text-anchor="end" font-size="10" fill="currentColor">100%</text>` +
+      `<path d="${d}" fill="none" stroke="#087991" stroke-width="1.4"/>${lt}</svg></div>`;
+  }).join("");
+}
+
 function render() {
   const chans = [...new Set(reports.flatMap(r => r.uv.map(p => p.channel)))];
   const secs = [];
@@ -250,7 +386,7 @@ function render() {
   $("bar").hidden = $("note").hidden = !secs.length;
   $("tables").innerHTML = secs.map((s, i) =>
     `<section><div class="sh"><h2>${esc(s.ch)}</h2><div class="sh-actions"><button data-act="copy" data-i="${i}">Copy table</button><button class="primary" data-act="eln" data-i="${i}">Copy ELN ready Table</button></div></div>` +
-    `<div class="wrap"><table><thead><tr><th>Ignore</th>${COLS.map(c => `<th class="${c[2]==='n'?'n':''}">${c[0]}</th>`).join("")}</tr></thead><tbody>` +
+    `${plotsFor(s)}<div class="wrap"><table><thead><tr><th>Ignore</th>${COLS.map(c => `<th class="${c[2]==='n'?'n':''}">${c[0]}</th>`).join("")}</tr></thead><tbody>` +
     s.rows.map(r => `<tr style="${r.ign ? 'opacity:.45;text-decoration:line-through' : ''}"><td><input type="checkbox" data-k="${esc(r.key)}" ${r.ign ? "checked" : ""} aria-label="Ignore peak at ${esc(r.rt)} min"></td>` +
       COLS.map(c => `<td class="${c[2]||''}">${esc(r[c[1]])}</td>`).join("") + "</tr>").join("") +
     "</tbody></table></div></section>").join("");
@@ -269,6 +405,7 @@ function asElnText(rows) {
 
 $("tables").addEventListener("click", async e => {
   const b = e.target.closest("button[data-act]"); if (!b) return;
+  if (b.dataset.act === "svg") { const svg = b.closest(".plot").querySelector("svg"); const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([svg.outerHTML.replace("<svg", '<svg xmlns="http://www.w3.org/2000/svg"')], { type: "image/svg+xml" })); a.download = b.dataset.name + ".svg"; a.click(); return; }
   const s = window._secs[+b.dataset.i];
   if (b.dataset.act === "copy") {
     await navigator.clipboard.writeText(asText(s.rows, "\t"));
@@ -285,7 +422,7 @@ $("file").onchange = e => { handle([...e.target.files]); e.target.value = ""; };
 ["dragleave","drop"].forEach(ev => $("drop").addEventListener(ev, e => { e.preventDefault(); $("drop").classList.remove("over"); }));
 $("drop").addEventListener("drop", e => handle([...e.dataTransfer.files].filter(f => /pdf$/i.test(f.type) || /\.pdf$/i.test(f.name))));
 $("tables").addEventListener("change", e => { const k = e.target.dataset && e.target.dataset.k; if (k) { e.target.checked ? ignored.add(k) : ignored.delete(k); render(); } });
-$("tol").oninput = $("share").onchange = render;
+$("tol").oninput = $("share").onchange = $("wmode").onchange = render;
 </script>
 </body>
 </html>
